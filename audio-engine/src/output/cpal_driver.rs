@@ -103,6 +103,8 @@ impl Driver for CpalDriver {
         // The device's own rate and format, so the system does not convert again.
         let supported = device.default_output_config().map_err(device_failure)?;
         let config = supported.config();
+        #[cfg(target_os = "linux")]
+        let config = alsa_stream_config(config, supported.buffer_size(), sound_server_running());
         let (rate, channels) = (config.sample_rate, config.channels);
         let renderer = make(rate, channels);
         let events = self.events.clone();
@@ -155,6 +157,28 @@ impl Driver for CpalDriver {
     fn take_events(&mut self) -> Vec<DeviceEvent> {
         self.events.lock().map(|mut list| std::mem::take(&mut *list)).unwrap_or_default()
     }
+}
+
+// Native ALSA defaults can ask for more audio per callback than the mixer
+// keeps queued (120 ms), leaving the rest silent. Request a 20 ms period;
+// ALSA may round it to the nearest supported size.
+#[cfg(any(target_os = "linux", test))]
+fn alsa_stream_config(
+    mut config: cpal::StreamConfig,
+    supported: &cpal::SupportedBufferSize,
+    shared: bool,
+) -> cpal::StreamConfig {
+    // Sound servers choose their own working periods; keep those defaults.
+    if shared {
+        return config;
+    }
+    let wanted = (config.sample_rate / 50).max(1);
+    let frames = match supported {
+        cpal::SupportedBufferSize::Range { min, max } => wanted.clamp(*min, *max),
+        cpal::SupportedBufferSize::Unknown => wanted,
+    };
+    config.buffer_size = cpal::BufferSize::Fixed(frames);
+    config
 }
 
 fn build<T>(
@@ -270,6 +294,62 @@ fn device_event(kind: cpal::ErrorKind, why: impl FnOnce() -> String) -> Option<D
 mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
+
+    fn alsa_config(rate: u32, range: &cpal::SupportedBufferSize) -> cpal::StreamConfig {
+        alsa_stream_config(
+            cpal::StreamConfig { channels: 1, sample_rate: rate, buffer_size: cpal::BufferSize::Default },
+            range,
+            false,
+        )
+    }
+
+    #[test]
+    fn alsa_period_follows_the_rate_and_device_limits() {
+        use cpal::{
+            BufferSize::Fixed,
+            SupportedBufferSize::{Range, Unknown},
+        };
+        assert_eq!(alsa_config(48_000, &Unknown).buffer_size, Fixed(960));
+        assert_eq!(alsa_config(44_100, &Unknown).buffer_size, Fixed(882));
+        assert_eq!(alsa_config(96_000, &Range { min: 64, max: 1024 }).buffer_size, Fixed(1024));
+        assert_eq!(alsa_config(48_000, &Range { min: 2048, max: 8192 }).buffer_size, Fixed(2048));
+    }
+
+    #[test]
+    fn sound_servers_keep_their_default_period() {
+        let config =
+            cpal::StreamConfig { channels: 2, sample_rate: 48_000, buffer_size: cpal::BufferSize::Default };
+        assert_eq!(
+            alsa_stream_config(config, &cpal::SupportedBufferSize::Unknown, true).buffer_size,
+            cpal::BufferSize::Default
+        );
+    }
+
+    #[test]
+    fn alsa_period_does_not_drain_the_ring_and_pad_most_of_the_callback() {
+        use crate::output::{OutputShared, ring};
+        let rate = 48_000;
+        let config = alsa_config(rate, &cpal::SupportedBufferSize::Unknown);
+        let cpal::BufferSize::Fixed(frames) = config.buffer_size else {
+            panic!("an explicit period is needed")
+        };
+        // The Nexus 5X's default period was 680 ms. Model a full 120 ms
+        // producer target, then ask the real renderer to fill each period.
+        let render = |frames: usize| {
+            let (mut producer, consumer) = ring(rate as usize * 400 / 1000);
+            for _ in 0..rate as usize * 120 / 1000 * 2 {
+                producer.push(0.5).unwrap();
+            }
+            let shared = Arc::new(OutputShared::new(rate));
+            shared.set_paused(false);
+            let mut renderer = Renderer::new(consumer, shared, rate, config.channels);
+            let mut out = vec![0f32; frames];
+            renderer.render(&mut out, Duration::ZERO);
+            out.iter().filter(|sample| **sample == 0.0).count()
+        };
+        assert!(render(rate as usize * 680 / 1000) > rate as usize / 2);
+        assert_eq!(render(frames as usize), 0, "the requested period is filled with audio");
+    }
 
     #[test]
     fn a_cards_own_devices_are_told_from_the_servers() {

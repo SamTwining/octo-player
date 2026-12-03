@@ -51,6 +51,11 @@ same sound shaping as the Android app, and a sample-accurate clock.
 - **Ring.** The player keeps about 120 ms in a lock-free SPSC ring (`rtrb`).
   The callback never locks, allocates or waits: it copies, applies volume
   and the 10 ms fades for pause, resume and jumps, and records timing.
+  On Linux without a running PipeWire or PulseAudio server, the engine
+  requests a 20 ms ALSA callback period, clamped to the device's advertised
+  range. Some native ALSA defaults exceed the queued
+  audio and would fill much of every callback with silence. ALSA may round
+  the requested period to a supported size.
 - **Gapless.** A lane runs consecutive songs through one resampler, so a
   join at the same source rate is exact to the sample, even when the device
   rate differs. Encoder delay and padding are trimmed where symphonia
